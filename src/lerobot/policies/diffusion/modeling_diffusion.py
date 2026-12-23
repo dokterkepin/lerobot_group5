@@ -23,7 +23,7 @@ TODO(alexander-soare):
 import math
 from collections import deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 import einops
 import numpy as np
@@ -43,7 +43,9 @@ else:
     DDIMScheduler = None
     DDPMScheduler = None
 
-from ..pretrained import PreTrainedPolicy
+from ..chunk import ChunkPolicySpec, ExecutionMode
+from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs
+from ..rtc.modeling_rtc import RTCProcessor
 from ..utils import (
     get_device_from_parameters,
     get_dtype_from_parameters,
@@ -83,8 +85,31 @@ class DiffusionPolicy(PreTrainedPolicy):
         self._queues: dict[str, deque[Tensor]] = {}
 
         self.diffusion = DiffusionModel(config)
+        self.init_rtc_processor()
 
         self.reset()
+
+    def supports_rtc(self) -> bool:
+        return True
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        steps = min(self.config.n_action_steps, self.config.horizon - self.config.n_obs_steps + 1)
+        return ChunkPolicySpec(
+            prediction_steps=steps,
+            execution_steps=steps,
+            modes=(ExecutionMode.CHUNK, ExecutionMode.RTC_GUIDED),
+            current_observation_only=self.config.n_obs_steps == 1,
+            local_observation_steps=self.config.n_obs_steps,
+        )
+
+    def init_rtc_processor(self) -> None:
+        rtc = self.config.rtc_config
+        if rtc is None or not rtc.enabled:
+            self.diffusion.rtc_processor = None
+            return
+        if not 0 < rtc.execution_horizon <= self.chunk_inference_spec().prediction_steps:
+            raise ValueError("Diffusion RTC execution_horizon must fit within the predicted action chunk.")
+        self.diffusion.rtc_processor = RTCProcessor(rtc)
 
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
@@ -101,12 +126,18 @@ class DiffusionPolicy(PreTrainedPolicy):
             self._queues[OBS_ENV_STATE] = deque(maxlen=self.config.n_obs_steps)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], *, noise: Tensor | None = None) -> Tensor:
+    def predict_action_chunk(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        noise: Tensor | None = None,
+        **rtc_kwargs: Unpack[RTCActionSelectKwargs],
+    ) -> Tensor:
         """Predict a chunk of actions given environment observations.
 
         Supports two modes:
         - Online (queues populated via select_action): stacks observations from internal queues.
-        - Offline (empty queues, e.g. dataloader batch): uses the batch directly.
+        - Direct (empty queues, e.g. offline or RTC): uses the observation history in the batch.
 
         `noise` is the optional starting sample of shape `(B, horizon, action_dim)`. The DDPM scheduler still
         adds fresh noise at every step, so only DDIM is fully driven by `noise`.
@@ -116,12 +147,15 @@ class DiffusionPolicy(PreTrainedPolicy):
             batch = {k: torch.stack(list(self._queues[k]), dim=1) for k in batch if k in self._queues}
         else:
             batch = dict(batch)
+            for key in (OBS_STATE, OBS_ENV_STATE):
+                if key in batch and batch[key].ndim == 2:
+                    batch[key] = batch[key].unsqueeze(1)
             if self.config.image_features:
                 for key in self.config.image_features:
                     if batch[key].ndim == 4:
                         batch[key] = batch[key].unsqueeze(1)
                 batch[OBS_IMAGES] = torch.stack([batch[key] for key in self.config.image_features], dim=-4)
-        actions = self.diffusion.generate_actions(batch, noise=noise)
+        actions = self.diffusion.generate_actions(batch, noise=noise, **rtc_kwargs)
         return actions
 
     @torch.no_grad()
@@ -205,6 +239,7 @@ class DiffusionModel(nn.Module):
     def __init__(self, config: DiffusionConfig) -> None:
         super().__init__()
         self.config = config
+        self.rtc_processor: RTCProcessor | None = None
 
         robot_state_feature = config.robot_state_feature
         if robot_state_feature is None:
@@ -256,6 +291,7 @@ class DiffusionModel(nn.Module):
         global_cond: Tensor | None = None,
         generator: torch.Generator | None = None,
         noise: Tensor | None = None,
+        **rtc_kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         device = get_device_from_parameters(self)
         dtype = get_dtype_from_parameters(self)
@@ -274,17 +310,83 @@ class DiffusionModel(nn.Module):
 
         self.noise_scheduler.set_timesteps(self.num_inference_steps)
 
+        prefix = rtc_kwargs.get("prev_chunk_left_over")
+        rtc = self.rtc_processor
+        alpha_cumprod = None
+        prefix_offset = self.config.n_obs_steps - 1
+        if rtc is not None and prefix is not None and prefix.numel():
+            if prefix.ndim == 2:
+                prefix = prefix.unsqueeze(0)
+            if prefix.ndim != 3 or prefix.shape[0] != batch_size or prefix.shape[2] != sample.shape[2]:
+                raise ValueError("Diffusion RTC prefix must match the batch size and action dimension.")
+            prefix = prefix[:, : sample.shape[1] - prefix_offset].to(sample)
+            # Keep scheduler coefficients on CPU to avoid synchronizing the GPU at every step.
+            alpha_cumprod = self.noise_scheduler.alphas_cumprod.cpu()
+
         for t in self.noise_scheduler.timesteps:
-            # Predict model output.
-            model_output = self.unet(
-                sample,
-                torch.full(sample.shape[:1], t, dtype=torch.long, device=sample.device),
-                global_cond=global_cond,
-            )
+            timesteps = torch.full(sample.shape[:1], t, dtype=torch.long, device=sample.device)
+            if alpha_cumprod is None:
+                model_output = self.unet(sample, timesteps, global_cond=global_cond)
+            else:
+                assert rtc is not None and prefix is not None
+                model_output = self._guided_model_output(
+                    sample,
+                    timesteps,
+                    global_cond,
+                    float(alpha_cumprod[t]),
+                    rtc,
+                    prefix,
+                    prefix_offset,
+                    rtc_kwargs.get("inference_delay") or 0,
+                    rtc_kwargs.get("execution_horizon"),
+                )
             # Compute previous image: x_t -> x_t-1
             sample = self.noise_scheduler.step(model_output, t, sample, generator=generator).prev_sample
 
         return sample
+
+    def _guided_model_output(
+        self,
+        sample: Tensor,
+        timesteps: Tensor,
+        global_cond: Tensor | None,
+        alpha_cumprod: float,
+        rtc: RTCProcessor,
+        prefix: Tensor,
+        prefix_offset: int,
+        inference_delay: int,
+        execution_horizon: int | None,
+    ) -> Tensor:
+        # Rescale the diffusion latent to the equivalent straight flow path.
+        # x_flow = (1 - time) * x_clean + time * epsilon, and velocity = epsilon - x_clean.
+        signal_scale = math.sqrt(alpha_cumprod)
+        noise_scale = math.sqrt(1 - alpha_cumprod)
+        scale = signal_scale + noise_scale
+        time = noise_scale / scale
+        signal_fraction = signal_scale / scale
+        flow_sample = sample / scale
+
+        def denoise(flow_latent: Tensor) -> Tensor:
+            # RTCProcessor calls this inside enable_grad. Differentiate through the U-Net with
+            # respect to the latent, without accumulating parameter gradients.
+            model_output = self.unet(flow_latent.requires_grad_() * scale, timesteps, global_cond=global_cond)
+            if self.config.prediction_type == "epsilon":
+                return (model_output - flow_latent) / signal_fraction
+            return (flow_latent - model_output) / time
+
+        velocity = rtc.denoise_step(
+            flow_sample,
+            prefix,
+            inference_delay,
+            time,
+            denoise,
+            execution_horizon,
+            prefix_offset=prefix_offset,
+        ).detach()
+        # Convert the guided velocity back to the scheduler's original prediction type.
+        if self.config.prediction_type == "epsilon":
+            return flow_sample + signal_fraction * velocity
+        return flow_sample - time * velocity
 
     def _prepare_global_conditioning(self, batch: dict[str, Tensor]) -> Tensor:
         """Encode image features and concatenate them all together along with the state vector."""
@@ -324,7 +426,9 @@ class DiffusionModel(nn.Module):
         # Concatenate features then flatten to (B, global_cond_dim).
         return torch.cat(global_cond_feats, dim=-1).flatten(start_dim=1)
 
-    def generate_actions(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
+    def generate_actions(
+        self, batch: dict[str, Tensor], noise: Tensor | None = None, **rtc_kwargs: Unpack[RTCActionSelectKwargs]
+    ) -> Tensor:
         """
         This function expects `batch` to have:
         {
@@ -342,7 +446,7 @@ class DiffusionModel(nn.Module):
         global_cond = self._prepare_global_conditioning(batch)  # (B, global_cond_dim)
 
         # run sampling
-        actions = self.conditional_sample(batch_size, global_cond=global_cond, noise=noise)
+        actions = self.conditional_sample(batch_size, global_cond=global_cond, noise=noise, **rtc_kwargs)
 
         # Extract `n_action_steps` steps worth of actions (from the current observation).
         start = n_obs_steps - 1

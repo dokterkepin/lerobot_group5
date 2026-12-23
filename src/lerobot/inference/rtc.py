@@ -21,10 +21,13 @@ import logging
 import math
 import time
 import traceback
+from collections import deque
+from collections.abc import Mapping
 from copy import deepcopy
 from threading import Event, Lock, Thread
 from typing import Any
 
+import numpy as np
 import torch
 
 from lerobot.lerobot_types import EnvTransition
@@ -73,8 +76,8 @@ def validate_local_chunk_policy(policy: PreTrainedPolicy) -> ChunkPolicySpec:
     """Check local asynchronous compatibility before connecting hardware or starting a worker."""
     try:
         spec = policy.chunk_inference_spec()
-        if not spec.current_observation_only:
-            raise ValueError("Local asynchronous inference does not implement temporal observation sampling")
+        if not spec.current_observation_only and spec.local_observation_steps == 1:
+            raise ValueError("Policy does not declare supported local temporal observation sampling")
     except (ValueError, NotImplementedError) as exc:
         raise ValueError(
             f"{type(policy).__name__} cannot run with local asynchronous inference: {exc} "
@@ -190,7 +193,7 @@ class RTCInferenceEngine(InferenceEngine):
                     "buffer exhaustion remains terminal"
                 )
 
-        self._obs_holder: dict[str, Any] = {}
+        self._observations: deque[tuple[dict, float]] = deque(maxlen=self._policy_spec.local_observation_steps)
         self._obs_lock = Lock()
         # Bumped by reset() under _obs_lock, so a chunk whose inference started before a
         # reset is discarded instead of merged into the fresh queue.
@@ -266,7 +269,7 @@ class RTCInferenceEngine(InferenceEngine):
             raise RuntimeError("RTC inference engines cannot be restarted; create a new session")
         self._started = True
         self._runtime.invalidate()
-        self._obs_holder = {"obs": None}
+        self._observations.clear()
         self._shutdown_event.clear()
         self._rtc_thread = Thread(
             target=self._rtc_loop,
@@ -298,7 +301,7 @@ class RTCInferenceEngine(InferenceEngine):
         self._runtime.deactivate()
         with self._obs_lock:
             self._reset_epoch += 1
-            self._obs_holder["obs"] = None
+            self._observations.clear()
             self._hold.clear()
 
     def resume(self) -> None:
@@ -352,7 +355,7 @@ class RTCInferenceEngine(InferenceEngine):
             # check-and-merge, so a reset cannot leak a pre-reset chunk into the fresh
             # queue.  Lock order is _obs_lock -> queue.lock on both sides.
             self._runtime.invalidate()
-            self._obs_holder["obs"] = None
+            self._observations.clear()
             self._reset_epoch += 1
             self._reset_pending = True
             self._hold.clear()
@@ -386,8 +389,7 @@ class RTCInferenceEngine(InferenceEngine):
             captured_at = time.monotonic()
         owned = deepcopy(obs)
         with self._obs_lock:
-            self._obs_holder["obs"] = owned
-            self._obs_holder["capture_time"] = captured_at
+            self._observations.append((owned, captured_at))
 
     def dispatch_allowed(self) -> bool:
         """Revoke dispatch on every motor tick, including interpolation-only ticks."""
@@ -403,7 +405,7 @@ class RTCInferenceEngine(InferenceEngine):
         """Let the worker submit text only after the control thread held the robot."""
         with self._obs_lock:
             if self._hold.acknowledge():
-                self._obs_holder["obs"] = None
+                self._observations.clear()
                 self._runtime.acknowledge_starvation_hold()
         if self.failed and self._global_shutdown_event is not None:
             self._global_shutdown_event.set()
@@ -502,6 +504,41 @@ class RTCInferenceEngine(InferenceEngine):
     # RTC: background inference thread
     # ------------------------------------------------------------------
 
+    def _prepare_action_batch(
+        self,
+        observation: ObservationSnapshot,
+        history: tuple[tuple[dict, float], ...],
+        device: torch.device,
+    ) -> dict[str, Any]:
+        def prepare(frame: Mapping[str, np.ndarray]) -> dict[str, Any]:
+            batch = prepare_observation_for_inference(
+                {key: value.copy() for key, value in frame.items()},
+                device,
+                observation.task,
+                self._robot.robot_type,
+            )
+            batch["task"] = [observation.task]
+            return self._preprocessor(batch)
+
+        history_steps = self._policy_spec.local_observation_steps
+        if history_steps == 1:
+            return prepare(observation.features)
+
+        batches = [
+            prepare(build_dataset_frame(self._obs_features, obs, prefix="observation")) for obs, _ in history
+        ]
+        latest = prepare(observation.features)
+        batches.append(latest)
+        # At startup, fill missing history with the oldest frame, matching select_action.
+        batches = [batches[0]] * (history_steps - len(batches)) + batches
+        return {
+            **latest,
+            **{
+                key: torch.stack([batch[key] for batch in batches], dim=1)
+                for key in (self._policy.config.input_features or {})
+            },
+        }
+
     def _rtc_loop(self) -> None:
         """Own all policy/processor mutations and use the shared chunk runtime."""
         try:
@@ -541,7 +578,7 @@ class RTCInferenceEngine(InferenceEngine):
                         time.sleep(_RTC_IDLE_SLEEP_S)
                         continue
                     with self._obs_lock:
-                        obs = self._obs_holder.get("obs")
+                        obs = self._observations[-1][0] if self._observations else None
                         generation = self._runtime.generation
                         self._active_query_generation = generation
                         self._runtime.complete_starvation_invalidation(generation)
@@ -553,7 +590,7 @@ class RTCInferenceEngine(InferenceEngine):
                                 generation
                             ):
                                 self._hold.clear()
-                                self._obs_holder["obs"] = None
+                                self._observations.clear()
                         continue
                     if obs is None:
                         time.sleep(_RTC_IDLE_SLEEP_S)
@@ -565,18 +602,18 @@ class RTCInferenceEngine(InferenceEngine):
                         # resume. A healthy active run must obtain fresh actions.
                         if self._runtime.release_hold(generation):
                             self._hold.clear()
-                            self._obs_holder["obs"] = None
+                            self._observations.clear()
                     continue
                 if self._rtc_queue_threshold < 0 or not self._runtime.should_request():
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
                 with self._obs_lock:
-                    obs = self._obs_holder.get("obs")
-                    capture_time = self._obs_holder.get("capture_time")
+                    captures = tuple(self._observations)
                     epoch_before = self._reset_epoch
-                if obs is None or capture_time is None:
+                if not captures:
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
+                obs, capture_time = captures[-1]
                 with self._task_lock:
                     task, task_version = self._task, self._task_version
                     self._task_changed = False
@@ -597,15 +634,8 @@ class RTCInferenceEngine(InferenceEngine):
                     delay = 0 if inference_count == 1 else 1
                     if self._runtime.mode is ExecutionMode.RTC_TRAINED and delay:
                         delay = min(self._policy_spec.training_max_delay, self._rtc_config.execution_horizon)
-                batch = prepare_observation_for_inference(
-                    {key: value.copy() for key, value in observation.features.items()},
-                    policy_device,
-                    task,
-                    self._robot.robot_type,
-                )
-                batch["task"] = [task]
                 with chunk_inference_context(request.mode):
-                    preprocessed = self._preprocessor(batch)
+                    preprocessed = self._prepare_action_batch(observation, captures[:-1], policy_device)
                     prediction = predict_chunk(
                         self._policy,
                         self._postprocessor,

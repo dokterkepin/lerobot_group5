@@ -79,8 +79,12 @@ class ChunkPolicySpec:
     current_observation_only: bool = True
     retains_session_state: bool = True
     training_max_delay: int = 0
+    # Local policies can request consecutive control-tick observations as [B, T, ...].
+    local_observation_steps: int = 1
 
     def __post_init__(self) -> None:
         """Validate the policy's declared prediction and execution lengths."""
         if not 0 < self.execution_steps <= self.prediction_steps:
             raise ValueError("Execution length must be positive and no longer than prediction length.")
+        if self.local_observation_steps < 1:
+            raise ValueError("Local observation history must contain at least one step.")
